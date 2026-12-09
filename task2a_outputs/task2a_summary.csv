@@ -1,0 +1,15 @@
+,value
+Instance Recall@1,0.2771
+Class-aware Recall@1,0.9669
+Instance Recall@3,0.4471
+Class-aware Recall@3,0.981
+Instance Recall@5,0.5356
+Class-aware Recall@5,0.9864
+Caption-level MAP,0.3994
+Class-aware MAP,0.8308
+BERTScore P,0.6425
+BERTScore R,0.6558
+BERTScore F1,0.6494
+BERTScore F1 > 0.7 rate,0.37
+CLIPScore matched (mean),0.7556
+CLIPScore mismatched (mean),0.3624

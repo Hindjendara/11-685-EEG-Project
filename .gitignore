@@ -1,0 +1,4 @@
+*.pth
+*.safetensors
+*.npz
+report_overleaf.zip

@@ -1,0 +1,793 @@
+\documentclass{article}
+
+% numeric, sorted, compressed citations ([3,5--7])
+\PassOptionsToPackage{numbers,sort&compress}{natbib}
+\usepackage[final]{neurips_2019}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{amsfonts}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black}
+
+\graphicspath{{figures/}}
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+\newcommand{\Lcal}{\mathcal{L}}
+
+\title{What Is in Half a Second of EEG? Object-Category Decoding\\and Caption Retrieval with a CLIP-Aligned EEG Encoder}
+
+\author{%
+  Hind Jendara \\
+  Carnegie Mellon University \\
+  \texttt{hjendara@andrew.cmu.edu} \\
+  \And
+  Sophie Wang \\
+  Carnegie Mellon University \\
+  \texttt{sophiewa@andrew.cmu.edu} \\
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Electroencephalography (EEG) records the brain's electrical activity through scalp electrodes. We ask how much a
+single 0.5\,s, 122-electrode EEG trial, recorded while a person views a photograph, reveals about that photograph.
+On 13 subjects of the ds005589 dataset, training on three recording sessions and testing on a later one, we (1)
+classify the object category (20 classes, chance 5\%) and (2) retrieve the photograph's caption from 4,046
+candidates by mapping EEG into CLIP's text-embedding space. A fully connected baseline reaches 9.73\% test
+accuracy. Our CNN--Transformer, which summarises each electrode over time and then lets electrodes attend to each
+other, matches it (9.37\%, McNemar $p=0.52$) with 100$\times$ fewer parameters; per-subject output heads are
+significantly worse (7.65\%). CLIP retrieves a caption of the correct category for 96.7\% of images, the ceiling
+for an EEG model that imitates it. From EEG, all 11 configurations beat a permutation-chance reference, but by
+small margins (class-aware MAP $+0.016$, 95\% CI $[0.012,0.020]$, frozen CLIP), and exact-caption retrieval is at
+chance. Fine-tuning CLIP's text encoder doubles the margin, but does so by collapsing each class's captions onto
+nearly one point (within-class cosine 0.985). Cross-session overfitting, biased predictions and hubness are the
+main failure modes.
+\end{abstract}
+
+% =====================================================================================================
+\section{Introduction}
+\label{sec:intro}
+
+\paragraph{Motivation.}
+Decoding what a person sees from non-invasive brain recordings is a building block for brain--computer
+interfaces and a tool for studying how the brain represents objects. EEG is cheap, portable and has millisecond
+time resolution, but it is a difficult signal for learning: each electrode measures the summed activity of
+millions of neurons through the skull, so single-trial recordings are dominated by background activity and
+artifacts (eye and muscle movements); the same image evokes different scalp patterns in different people; and
+the signal drifts between recording days because electrode placement and skin contact change. Object category
+can be decoded from MEG within about 200\,ms of image onset \cite{cichy2014resolving}, so a 0.5\,s window should
+contain it. Aligning brain signals with vision--language models such as CLIP \cite{radford2021clip} lets a decoder
+be evaluated on open-ended semantic targets \cite{song2024nice,li2024atm,benchetrit2024brain,scotti2023mindeye}.
+
+\paragraph{Problem statement.}
+The input is one trial $X\in\mathbb{R}^{122\times 500}$ (122 electrodes $\times$ 500 time samples) together with
+the identity $s\in\{1,\dots,13\}$ of the subject. \textbf{Task~1} predicts the object category
+$y\in\{1,\dots,20\}$ of the viewed image. \textbf{Task~2A} uses no EEG: it measures how well CLIP retrieves an
+image's caption from the image itself, which is the reference point for an EEG model trained to imitate CLIP.
+\textbf{Task~2B} learns an encoder $f(X,s)\in\mathbb{S}^{511}$ (a unit vector in CLIP's 512-d space) such that
+the caption of the viewed image ranks high, by cosine similarity, among all candidate captions.
+
+\paragraph{Objectives.}
+Qualitatively, we want to know (Q1) whether category information in single-trial EEG generalises from one
+recording day to another; (Q2) whether an architecture with built-in temporal and spatial structure, and
+subject-specific output layers, helps compared with a flat fully connected (FC) network; (Q3) whether aligning
+EEG to CLIP's caption space yields retrieval that is above chance and semantically meaningful, and which loss
+terms and adaptation choices are responsible; and (Q4) what the dominant failure modes are. Quantitatively, we
+set these targets on the held-out test session: (O1) accuracy significantly above the 5\% chance level, compared
+with the FC baseline by a paired test; (O2) CLIP's own retrieval scores as the Task~2B ceiling; (O3) class-aware
+MAP above a permutation-chance reference with a 95\% bootstrap CI that excludes zero, and instance recall compared
+with its chance value of $1/4046$.
+
+\paragraph{Contributions.}
+(i) A 135k-parameter CNN--Transformer that matches the 15.6M-parameter FC baseline, with paired significance
+tests for every comparison; (ii) an EEG$\rightarrow$CLIP aligner evaluated in 11 configurations, including
+ablations of every loss term; (iii) a permutation-chance protocol for retrieval, which is necessary because the
+chance level itself ranges from 0.067 to 0.102 class-aware MAP across models; (iv) evidence that fine-tuning
+CLIP's text encoder raises scores by collapsing the text space, and an analysis of hubness in retrieval.
+
+% =====================================================================================================
+\section{Related work and background}
+\label{sec:related}
+
+\paragraph{Deep learning for EEG decoding.}
+Classical EEG pipelines combine hand-designed spatial filters with linear classifiers \cite{lotte2018review}.
+ShallowConvNet, DeepConvNet \cite{schirrmeister2017deep} and EEGNet \cite{lawhern2018eegnet} replaced them with
+CNNs that first convolve over time and then combine electrodes, mirroring the band-pass + spatial-filter
+structure of the classical pipeline; EEG Conformer \cite{song2023conformer} adds self-attention on top. Our encoder
+keeps ``time first, space second'' but implements the spatial step as self-attention over electrode tokens.
+Rommel et al.\ \cite{rommel2022augmentation} compare EEG augmentations; we test two simple ones. Because brain
+responses differ between people, Défossez et al.\ \cite{defossez2023speech} add a subject-specific layer to a
+shared network, as our per-subject heads and projectors do.
+
+\paragraph{Visual decoding from brain signals.}
+Spampinato et al.\ \cite{spampinato2017deep} reported high 40-class ImageNet accuracy from EEG, but Li et al.\
+\cite{li2021perils} showed that when all images of a class are recorded consecutively (block design) a classifier
+can exploit slow signal drift instead of visual content; train and test data must therefore not share temporal
+context, which is why we split by recording day. Large rapid-presentation datasets such as THINGS-EEG
+\cite{gifford2022things} enabled contrastive EEG--image alignment: NICE \cite{song2024nice} and ATM
+\cite{li2024atm} align EEG with CLIP image embeddings to identify the viewed image among unseen candidates; similar
+ideas exist for MEG \cite{benchetrit2024brain} and fMRI \cite{scotti2023mindeye}. These works align to CLIP's
+\emph{image} embeddings; we align to its \emph{caption} embeddings, so retrieval results are readable as text.
+
+\paragraph{Contrastive learning, distillation and adaptation.}
+CLIP \cite{radford2021clip} trains image and text encoders with a symmetric InfoNCE loss \cite{oord2018cpc}: each
+item must pick out its true partner among the other items in the batch. InfoNCE treats every other item as a
+negative, even semantically equivalent ones; debiased contrastive learning \cite{chuang2020debiased} corrects for
+such false negatives. Knowledge distillation \cite{hinton2015distilling} trains a student to match a teacher's soft
+outputs, which convey which wrong answers are ``nearly right''. LoRA \cite{hu2022lora} adapts a frozen network
+through low-rank weight updates. Contrastive objectives trade off \emph{alignment} of positive pairs against
+\emph{uniformity} of the embeddings \cite{wang2020alignment}; losing uniformity is the collapse we observe in
+Sec.~\ref{sec:res2b}. In high dimensions a few points (``hubs'') are the nearest neighbour of many queries
+\cite{radovanovic2010hubs}, one of our failure modes.
+
+\paragraph{Background: metrics.}
+Recall@K is the standard measure for CLIP-style retrieval \cite{radford2021clip}; mean average precision (MAP)
+also accounts for the rank of every relevant item. BERTScore \cite{zhang2020bertscore} and CLIPScore
+\cite{hessel2021clipscore} give credit to near-synonymous captions. All are defined in Sec.~\ref{sec:metrics}.
+
+% =====================================================================================================
+\section{Methodology}
+\label{sec:method}
+
+\subsection{Dataset, splits, preprocessing and batch sampling}
+\label{sec:data}
+
+\paragraph{Data.}
+We use the slow-presentation paradigm of the multi-subject, multi-session EEG dataset ds005589
+\cite{xue2024mss} (OpenNeuro, CC0), in which each image is shown for 1\,s while 122-channel EEG is recorded. The
+stimuli are photographs from ImageNet \cite{deng2009imagenet} and PASCAL VOC \cite{everingham2010pascal}
+belonging to the 20 PASCAL VOC categories. As distributed for the course, the subset covers 13 subjects with 5
+sessions each; every session has 4 runs (400 trials). A trial is a $122\times500$ array (the files are labelled
+1000\,Hz, so 0.5\,s of signal). The validation and test sessions contain exactly 20 trials per class per subject,
+so chance accuracy is 5\%. Each of the 9,825 images has one short caption (median 7 words, e.g.\ ``Tandem bicycle parked
+beside a wooden fence''); 8,778 of these strings are distinct.
+
+\paragraph{Splits.}
+Sessions 1--3 form the training set (15,600 trials), session 4 the validation set (5,200) and session 5 the test
+set (5,200). Every subject appears in all three splits, so we measure \emph{cross-session} (different-day)
+generalisation, not generalisation to new people. The 5,200 test trials show 4,046 distinct images, which form
+the candidate caption pool of Tasks 2A and 2B. Images can recur across sessions: 1,642 of the 4,046 test images
+also appear in the validation session (we did not measure the overlap with training sessions).
+
+\paragraph{Normalisation.}
+Statistics are computed on the training set only and reused for validation and test, so nothing leaks from
+held-out sessions. For every electrode $c$ and time sample $t$ we subtract the training mean $\mu_{c,t}$, clip to
+$\pm500$ (per-point standard deviations of 2.4--79.5 are consistent with microvolts), and z-score each $(c,t)$
+position with the training statistics of the clipped data. Subtracting $\mu_{c,t}$ removes the average brain
+response shared by all images, so the models see only how a trial deviates from it; clipping limits artifacts.
+
+\paragraph{Batch sampling.}
+The FC baseline is trained full-batch: all 15,600 training trials form one unshuffled batch, so one epoch is one
+Adam step (100 in total) and BatchNorm sees the whole training set. The CNN--Transformer and Task~2B use shuffled
+mini-batches of 64 (244 steps per epoch), which typically mix most of the 13 subjects.
+
+\subsection{Models}
+\label{sec:models}
+
+Figure~\ref{fig:overview} shows the full system and Table~\ref{tab:arch} the encoder, layer by layer.
+
+\begin{figure}[!tb]
+  \centering
+  \resizebox{\linewidth}{!}{%
+  \begin{tikzpicture}[
+      font=\footnotesize, >={Latex[length=2mm]},
+      box/.style={draw, rounded corners=2pt, align=center, inner sep=3pt, minimum height=9mm, minimum width=20mm},
+      eeg/.style={box, fill=blue!8},
+      clp/.style={box, fill=orange!14},
+      io/.style={box, fill=gray!10},
+      lab/.style={font=\scriptsize, inner sep=1.5pt}]
+    % ---- Task 1 encoder (top row)
+    \node[io]  (x)    at (0,0)     {EEG trial $X$\\$122\times500$};
+    \node[eeg] (cnn)  at (3.0,0)   {temporal CNN\\(same weights for\\every electrode)};
+    \node[eeg] (tok)  at (6.0,0)   {122 tokens $\times$ 64\\+ learned electrode\\embedding};
+    \node[eeg] (tr)   at (9.0,0)   {Transformer $\times2$\\attention across\\electrodes};
+    \node[eeg] (h)    at (12.0,0)  {mean over\\electrodes + LN\\$h\in\mathbb{R}^{64}$};
+    \node[io]  (head) at (15.0,0)  {head$_s$: 20 logits\\(Task 1, $\Lcal_{\text{cls}}$)};
+    \draw[->] (x) -- (cnn); \draw[->] (cnn) -- (tok); \draw[->] (tok) -- (tr); \draw[->] (tr) -- (h);
+    \draw[->] (h) -- (head);
+    % ---- Task 2B (bottom rows)
+    \node[eeg] (proj) at (12.0,-1.9) {projector$_s$\\MLP $64{\to}256{\to}512$};
+    \node[io]  (loss) at (7.5,-1.9)  {$\Lcal_{\text{cos}},\ \Lcal_{\text{con}},\ \Lcal_{\text{KD}}$\\retrieval: rank by $z^\top t_j$};
+    \node[clp] (txt)  at (3.0,-1.9)  {CLIP text encoder\\frozen / LoRA / partial};
+    \node[io]  (cap)  at (0,-1.9)    {captions};
+    \node[clp] (img)  at (3.0,-3.5)  {CLIP image encoder\\(frozen teacher)};
+    \node[io]  (im)   at (0,-3.5)    {viewed image};
+    \draw[->] (h) -- node[lab,right]{Task 2B} (proj);
+    \draw[->] (proj) -- node[lab,above]{$z$} (loss);
+    \draw[->] (cap) -- (txt);
+    \draw[->] (txt) -- node[lab,above]{$t_j$} (loss);
+    \draw[->] (im) -- (img);
+    \draw[->] (img.east) -| node[lab,pos=0.3,above]{$v_i$: soft targets for $\Lcal_{\text{KD}}$} (loss.south);
+  \end{tikzpicture}}
+  \caption{System overview. Top (Task~1): a temporal CNN turns each electrode's trace into a 64-d token, a
+  Transformer lets the 122 tokens exchange information, and the pooled feature $h$ is classified by subject $s$'s
+  head. Bottom (Task~2B): a subject-specific projector maps $h$ to a unit vector $z$ trained to lie close to the
+  CLIP text embedding of the viewed image's caption (blue: EEG side, trained; orange: CLIP).}
+  \label{fig:overview}
+\end{figure}
+
+\paragraph{FC baseline.}
+The trial is flattened to 61,000 numbers and passed through Linear(61{,}000$\to$256), BatchNorm, ReLU and
+Linear(256$\to$20). Of its 15.62M parameters, 99.9\% are in the first layer: each hidden unit is a fixed template
+over every electrode--time point, so the model cannot share what it learns across time shifts or neighbouring
+electrodes. With roughly 1,000 parameters per training trial it can memorise the training set.
+
+\paragraph{CNN--Transformer (CNN-T, Task 1).}
+\emph{(i) Temporal CNN, shared by all electrodes.} Each electrode's trace is treated as a separate one-channel
+sequence. Average pooling by 5 low-passes and downsamples it to 100 samples; two strided convolutions (16 and 64
+filters, GELU, BatchNorm) extract temporal features; adaptive average pooling keeps 5 bins of roughly 100\,ms each,
+and a linear layer turns the $64\times5$ map into one 64-d token per electrode. \emph{(ii) Electrode embedding.} A
+learned 64-d vector per electrode is added to its token so that the Transformer knows where on the scalp a token
+comes from, which plays the role of a positional encoding. \emph{(iii) Spatial Transformer.} Two pre-LayerNorm
+\cite{xiong2020layernorm} Transformer encoder layers \cite{vaswani2017attention} (4 heads, feed-forward width 256,
+dropout 0.1) attend across the 122 electrode tokens. Attention therefore learns input-dependent combinations of
+electrodes (spatial filtering); time has already been summarised by the CNN. \emph{(iv) Readout.} Tokens are
+averaged and layer-normalised into $h\in\mathbb{R}^{64}$, then classified by either one shared linear head or one
+of 13 subject-specific heads, chosen by the subject index. The model has 150,820 parameters with per-subject heads
+and 135,220 with a shared head, about 100$\times$ fewer than the FC baseline.
+
+\paragraph{EEG$\rightarrow$CLIP aligner (Task 2B).}
+The encoder is initialised from the Task~1 per-subject-head checkpoint (epoch 14) and kept trainable except in
+the ``projector only'' run. A subject-specific two-layer MLP (64$\to$256, GELU, dropout 0.1, 256$\to$512) maps $h$
+to CLIP's space, followed by L2 normalisation, giving $z\in\mathbb{S}^{511}$. The 13 projectors have 1,926,912
+parameters in total. The Task~1 heads are kept as an auxiliary classifier. On the text side we use the
+CLIP ViT-B/32 text encoder (12 Transformer layers, width 512) \cite{radford2021clip} in three modes: \emph{frozen}
+(embeddings precomputed once); \emph{LoRA} \cite{hu2022lora}, with rank-8 updates ($\alpha=16$, dropout 0.05) on
+the query and value projections of all 12 layers (196,608 trainable parameters); and \emph{partial}, which unfreezes
+the last layer, the final LayerNorm and the text projection (3,415,552 parameters). The CLIP image encoder stays
+frozen and is only used to produce distillation targets.
+
+\begin{table}[!tb]
+  \caption{CNN--Transformer, layer by layer ($B$: batch size). Parameter counts verified against the saved
+  checkpoints; the FC baseline and the Task~2B additions are specified in the text.}
+  \label{tab:arch}
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{llr}
+    \toprule
+    Layer & Output shape & Parameters \\
+    \midrule
+    Input, reshaped to one sequence per electrode & $(122B)\times1\times500$ & 0 \\
+    AvgPool1d(5, stride 5) & $(122B)\times1\times100$ & 0 \\
+    Conv1d(1$\to$16, k7, s2, p3), BatchNorm, GELU & $(122B)\times16\times50$ & 160 \\
+    Conv1d(16$\to$64, k5, s2, p2), BatchNorm, GELU & $(122B)\times64\times25$ & 5,312 \\
+    AdaptiveAvgPool1d(5), Flatten & $(122B)\times320$ & 0 \\
+    Linear(320$\to$64), reshaped to tokens & $B\times122\times64$ & 20,544 \\
+    + learned electrode embedding & $B\times122\times64$ & 7,808 \\
+    2 Transformer layers (pre-LN, 4 heads, FFN 256) & $B\times122\times64$ & 99,968 \\
+    Mean over electrodes, LayerNorm & $B\times64$ & 128 \\
+    13 per-subject heads / 1 shared head, Linear(64$\to$20) & $B\times20$ & 16,900 / 1,300 \\
+    \textbf{Total} (per-subject / shared heads) & & \textbf{150,820 / 135,220} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Loss functions and optimisation}
+\label{sec:loss}
+
+\paragraph{Task 1.}
+Both classifiers minimise the cross-entropy
+$\Lcal_{\text{cls}}=-\frac{1}{B}\sum_{i=1}^{B}\log\operatorname{softmax}\big(g(X_i,s_i)\big)_{y_i}$, where
+$g(X_i,s_i)\in\mathbb{R}^{20}$ are the logits of trial $i$. The FC baseline uses Adam \cite{kingma2015adam} with
+learning rate $5\times10^{-5}$, no weight decay, 100 full-batch steps. The CNN--Transformer uses AdamW
+\cite{loshchilov2019adamw} with learning rate $3\times10^{-4}$ and decoupled weight decay $\lambda=10^{-2}$ for 40
+epochs. All runs use mixed precision \cite{micikevicius2018mixed} and seed 42, and we keep the checkpoint with the
+highest validation accuracy (ties broken by validation loss). Gradients of per-subject heads whose subject is
+absent from a batch are set to \texttt{None}, so AdamW gives them neither a momentum update nor weight decay. The
+augmentation variant multiplies each electrode of a training trial by a gain $g\sim\mathcal{N}(1,0.1^2)$ and
+zeroes each electrode with probability 0.1.
+
+\paragraph{Task 2B.}
+For a batch of $B$ trials, let $z_i$ be the EEG embedding of trial $i$, $t_j$ the (possibly adapted) CLIP text
+embedding of the caption of trial $j$'s image, $\bar t_j$ the same caption under frozen CLIP, $v_i$ the frozen CLIP
+image embedding of trial $i$'s image, $y_i$ its class, and $\tau=0.07$. All vectors have unit norm. The objective is
+$\Lcal = 1.0\,\Lcal_{\text{cos}} + 0.5\,\Lcal_{\text{KD}} + 0.5\,\Lcal_{\text{con}} + 0.3\,\Lcal_{\text{cls}}$ with
+\begin{align}
+  \Lcal_{\text{cos}} &= \frac{1}{B}\sum_{i}\big(1-z_i^\top t_i\big), \qquad
+  \Lcal_{\text{con}} = -\frac{1}{B}\sum_{i}\log\frac{\exp(z_i^\top t_i/\tau)}{\sum_{j} w_{ij}\exp(z_i^\top t_j/\tau)},
+  \quad w_{ij}=\begin{cases}0.1 & y_j=y_i,\ j\neq i\\ 1 & \text{otherwise}\end{cases} \label{eq:con}\\
+  \Lcal_{\text{KD}} &= \frac{1}{B}\sum_{i}\mathrm{KL}\big(p_i\,\|\,q_i\big), \qquad
+  p_{ij}=\frac{\exp(v_i^\top\bar t_j/\tau)}{\sum_k\exp(v_i^\top\bar t_k/\tau)}, \qquad
+  q_{ij}=\frac{\exp(z_i^\top t_j/\tau)}{\sum_k\exp(z_i^\top t_k/\tau)}. \label{eq:kd}
+\end{align}
+$\Lcal_{\text{cos}}$ pulls each EEG embedding toward its own caption in absolute terms. $\Lcal_{\text{con}}$ is a
+one-directional (EEG$\rightarrow$text) InfoNCE loss that only cares about the \emph{ranking} of captions in the
+batch. The weights $w_{ij}$ (added as $\log w_{ij}$ to the logits) shrink same-class captions in the denominator
+ten-fold: in a batch of 64 each trial has about three same-class neighbours whose captions are semantically close
+and should not be pushed away as hard (cf.\ \cite{chuang2020debiased}); ``standard InfoNCE'' sets all
+$w_{ij}=1$. $\Lcal_{\text{KD}}$ makes the EEG-to-caption similarity distribution match CLIP's own image-to-caption
+distribution over the batch, so the student also learns which wrong captions CLIP considers nearly right.
+$\Lcal_{\text{cls}}$ is the Task~1 cross-entropy on the auxiliary head. We use AdamW (weight decay $10^{-2}$),
+learning rate $10^{-4}$ for the EEG side and $10^{-4}$ (LoRA) or $10^{-5}$ (partial) for CLIP; two runs swap the
+CLIP learning rates. Each run trains for 20 epochs, keeping the epoch with the best validation class-aware MAP.
+
+\subsection{Evaluation metrics}
+\label{sec:metrics}
+
+\paragraph{Classification.}
+Accuracy is the fraction of test trials whose arg-max logit equals $y$. With $n=5{,}200$, its standard error near
+10\% is about 0.4 percentage points (pp). We compare classifiers with the exact McNemar test
+\cite{mcnemar1947} on the trials where exactly one of two models is correct.
+
+\paragraph{Retrieval.}
+A query $q$ (an image in 2A, an EEG trial in 2B) ranks all $M$ candidate captions by cosine similarity. Let
+$\mathrm{rel}_q(k)\in\{0,1\}$ indicate whether the caption at rank $k$ is relevant, $R_q=\sum_k\mathrm{rel}_q(k)$,
+and $P_q(k)=\frac1k\sum_{k'\le k}\mathrm{rel}_q(k')$ the precision at rank $k$. Then
+\begin{equation}
+\begin{aligned}
+\mathrm{Recall@}K
+&= \frac{1}{|Q|}\sum_q
+\mathbf{1}\Big[\sum_{k\le K}\mathrm{rel}_q(k)\ge 1\Big],\\
+\mathrm{AP}_q
+&= \frac{1}{R_q}\sum_{k=1}^{M}P_q(k)\,\mathrm{rel}_q(k),\\
+\mathrm{MAP}
+&= \frac{1}{|Q|}\sum_q\mathrm{AP}_q.
+\end{aligned}
+\end{equation}
+Under \emph{instance} relevance only the caption of the query's own image is relevant ($R_q=1$, so
+$\mathrm{AP}_q$ is the reciprocal rank); under \emph{class-aware} relevance every caption of the same class is
+relevant ($R_q\approx200$). The candidate pool has $M=4{,}046$ captions (one per test image).
+
+\paragraph{Permutation chance.}
+For each trained model we shuffle the EEG embeddings across test queries (fixed seed) and re-evaluate. This keeps
+the model's output distribution, including any preference for particular captions, but breaks the link between a
+trial and its embedding. A naive chance level of 0.05 would be wrong: caption embeddings cluster by class, so even a
+meaningless fixed query ranks captions in class blocks, which gives MAP well above 0.05. We report the gap (model
+$-$ chance) with a paired 95\% bootstrap confidence interval over queries (1,000 resamples).
+
+\paragraph{Semantic metrics.}
+BERTScore-F1 \cite{zhang2020bertscore} (RoBERTa-large \cite{liu2019roberta}, baseline-rescaled) compares the
+top-1 retrieved caption with the true caption, so a near-synonym counts as partially correct.
+$\mathrm{CLIPScore}(v,t)=2.5\max(\cos(v,t),0)$ \cite{hessel2021clipscore} measures how well a caption fits an
+image. For 2A we compare matched with randomly mismatched image--caption pairs; for 2B we compute CLIPScore between
+the viewed image and the caption retrieved from EEG.
+
+
+% =====================================================================================================
+\section{Baselines and extensions}
+\label{sec:baselines}
+
+\paragraph{Baseline selection.}
+For Task~1 the baseline is the course-provided FC network, which tests how far brute-force capacity goes without
+any notion of time or space \cite{lotte2018review}. For Task~2B it is the aligner with \emph{frozen} CLIP and the
+full loss: CLIP's text space stays fixed, as in \cite{song2024nice,li2024atm}, so every gain must come from the EEG
+side. Each 2B model is also compared with its own permutation chance; CLIP itself (Task~2A) is the ceiling.
+
+\paragraph{Baseline reproduction.}
+Figure~\ref{fig:task1}a shows our run of the FC baseline and the excerpt below is the original training log. The
+selected checkpoint (epoch 87, the best validation accuracy) reaches 53.36\% training accuracy (eval mode), 9.19\%
+validation and \textbf{9.73\% test} accuracy (test loss 3.186):
+{\footnotesize
+\begin{verbatim}
+=== Epoch 87/100 ===
+Train | Cls Acc: 53.4359% | Loss: 2.1081 | LR: 0.000050
+Val (Cls) | Acc: 9.1923% | Loss: 3.3875
+Best checkpoint: epoch 87
+Test accuracy: 9.73%
+Test loss: 3.1862
+Train (eval mode) | Accuracy: 53.3590% | Loss: 2.1994
+\end{verbatim}}
+\vspace{-2mm}
+The validation loss reaches its minimum (3.106) at epoch 19 and then rises while validation accuracy keeps
+creeping up: after epoch 19 the model becomes more confident on its wrong predictions faster than it gains
+correct ones.
+
+\paragraph{Extensions and experimental plan.}
+We ran 16 training runs (seed 42 each) plus the zero-shot CLIP evaluation. Task~1: the FC baseline, the
+CNN--Transformer with per-subject heads, and three variations (shared head; no weight decay; augmentation).
+Task~2B: 11 configurations along three axes, namely text-encoder adaptation (frozen; LoRA and partial
+fine-tuning, each at two CLIP learning rates), the EEG side (encoder frozen, only projectors trained), and loss
+ablations (remove the KD, classification, cosine or contrastive term, or use standard instead of debiased
+InfoNCE).
+
+% =====================================================================================================
+\section{Results and analysis}
+\label{sec:results}
+
+\subsection{Task 1: category decoding}
+\label{sec:res1}
+
+\begin{table}[!tb]
+  \caption{Task~1 accuracy (\%). FC: Adam, lr $5{\times}10^{-5}$, full batch. CNN-T: AdamW, lr $3{\times}10^{-4}$,
+  $\lambda=10^{-2}$, batch 64. Train accuracy is measured in eval mode at the selected checkpoint. Test standard
+  error $\approx0.4$\,pp; chance 5\%. $p$: exact McNemar test against the FC baseline ($^\ddagger$: against
+  ``per-subject heads'').}
+  \label{tab:task1}
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{5pt}
+  \begin{tabular}{lrcrrrrl}
+    \toprule
+    Model & Params & Batch & Sel.\ epoch & Train & Val & Test & McNemar $p$ \\
+    \midrule
+    FC baseline & 15.62M & full & 87 / 100 & 53.36 & 9.19 & \textbf{9.73} & -- \\
+    CNN-T, shared head & 135.2k & 64 & 13 / 40 & 15.89 & 8.92 & 9.37 & 0.52 \\
+    CNN-T, per-subject heads & 150.8k & 64 & 14 / 40 & 19.62 & 7.81 & 7.65 & $1{\times}10^{-4}$ \\
+    \quad without weight decay & 150.8k & 64 & 14 / 40 & 19.76 & 7.83 & 7.79 & 0.17$^{\ddagger}$ \\
+    \quad with augmentation & 150.8k & 64 & 13 / 40 & 17.08 & 7.75 & 7.29 & 0.36$^{\ddagger}$ \\
+    \bottomrule
+  \end{tabular}\\[1mm]
+  {\scriptsize Shared vs.\ per-subject heads: $p=0.0013$.}
+\end{table}
+
+\begin{figure}[!tb]
+  \centering
+  \includegraphics[width=\linewidth]{task1_curves.pdf}
+  \caption{Task~1 curves. (a) FC baseline: training accuracy (train mode, full batch, before each step) rises to
+  58\% while validation stays below 9.2\%. (b, c) CNN--Transformer: training accuracy climbs while validation peaks
+  around epochs 10--14 (dots: selected checkpoints); the dashed no-weight-decay curve overlaps the per-subject one.}
+  \label{fig:task1}
+\end{figure}
+
+Table~\ref{tab:task1} and Figure~\ref{fig:task1} summarise Task~1. \textbf{Every model is above chance} (the
+weakest, 7.29\%, is more than 6 standard errors above 5\%), so single-trial EEG carries category information that
+transfers to a new recording day (Q1). \textbf{But no architecture beats the FC baseline} (Q2): the shared-head
+CNN--Transformer reaches 9.37\% vs.\ 9.73\%; of the trials on which the two disagree, each is right about equally
+often (402 vs.\ 383, $p=0.52$). Its value is efficiency: it matches the baseline with over 100$\times$
+fewer parameters.
+
+\paragraph{Per-subject heads hurt.}
+The shared head is significantly better than 13 per-subject heads (9.37\% vs.\ 7.65\%, $p=0.0013$), even though
+the per-subject model fits the training sessions better (19.62\% vs.\ 15.89\%). Each per-subject head is trained
+on only 1,200 trials (60 per class), and it can fit subject- and session-specific patterns that do not recur in
+session 5. A shared head is forced to use features that are consistent across 13 people, and those turn out to be
+the ones that also persist across days.
+
+\paragraph{Weight decay has no effect, and this is expected.}
+Removing weight decay changes only 2.2\% of the test predictions ($p=0.17$). With decoupled decay, each step
+multiplies the weights by $(1-\eta\lambda)=1-3\times10^{-6}$; over the 3,416 steps up to the selected checkpoint
+this shrinks them by only about 1\%, far less than the gradient updates move them. A meaningful test would need
+$\lambda$ roughly 100$\times$ larger. \textbf{Augmentation} (random per-electrode gain and electrode dropout) slows
+the rise of training accuracy but does not change test accuracy significantly ($-0.36$\,pp, $p=0.36$).
+
+\paragraph{Overfitting to the training sessions.}
+CNN validation loss is lowest at epochs 6--10 and then rises while training accuracy climbs to 46--62\% by epoch
+40 (Fig.~\ref{fig:task1}b,c); the FC baseline fits 53\% of the training set but generalises to 9\%. Because
+subjects are shared across splits, this gap reflects session-specific signal (electrode placement, impedance,
+the subject's state), not subject identity.
+
+\paragraph{Subjects.}
+Per-subject test accuracy ranges from 6.0\% to 14.5\% (FC). Subject 28 is the best (or tied-best) for all five
+models (10.75--14.50\%); otherwise rankings agree only partially across models (Spearman 0.24--0.98), and with 400
+trials per subject (standard error $\approx$1.4\,pp) most differences are within noise.
+
+\subsection{Task 2A: CLIP image-to-caption retrieval (ceiling)}
+\label{sec:res2a}
+
+\begin{table}[!tb]
+  \caption{Task~2A: frozen CLIP ViT-B/32, each of the 4,046 test images queries the 4,046 test captions.
+  Instance-level chance for R@1 is $1/4046=0.025\%$.}
+  \label{tab:task2a}
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{5pt}
+  \begin{tabular}{lrrrr}
+    \toprule
+    Relevance & R@1 & R@3 & R@5 & MAP \\
+    \midrule
+    Instance & 27.71\% & 44.71\% & 53.56\% & 0.399 \\
+    Class-aware & 96.69\% & 98.10\% & 98.64\% & 0.831 \\
+    \bottomrule
+  \end{tabular}\hfill
+  \begin{tabular}{lr}
+    \toprule
+    Semantic metric (top-1 retrieval) & Value \\
+    \midrule
+    BERTScore F1 (P / R) & 0.649 (0.643 / 0.656) \\
+    BERTScore F1 $>0.7$ & 37.0\% of queries \\
+    CLIPScore matched / mismatched & 0.756 / 0.362 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+
+CLIP finds a caption of the right category for 96.7\% of images (Table~\ref{tab:task2a}) and the exact caption
+for 27.7\%; matched pairs have about twice the CLIPScore of mismatched ones ($0.756\pm0.077$ vs.\
+$0.362\pm0.108$). Two observations shape our analysis of 2B. First, CLIP's misses are fine-grained: 95.4\% of
+instance-level misses still retrieve a caption of the correct class (BERTScore of misses 0.515). Duplicate
+captions do not explain this: 9.9\% of test images share their exact caption with another image, but counting
+identical strings as hits raises R@1 only from 27.7\% to 27.9\%. Second, \textbf{class-aware MAP penalises
+multi-object scenes}. Per-class MAP ranges from 0.97 (flower) to 0.54 (person), although person's top-1 retrieval
+has the right class for 209 of 211 images: person photographs also show cars and sofas (``Person sitting in car
+with friends'', ``Two people on a white couch''), so captions labelled \emph{car} or \emph{sofa} legitimately rank
+high, and single-label relevance undercounts them.
+
+\subsection{Task 2B: retrieving captions from EEG}
+\label{sec:res2b}
+
+\begin{table}[!tb]
+  \caption{Task~2B on the test session (5,200 EEG queries, 4,046 candidate captions). cMAP: class-aware MAP;
+  gap: cMAP minus permutation chance with 95\% bootstrap CI; cR@K: class-aware recall (\%; permutation chance for
+  cR@1: 4.4--5.1\%); iR@1: instance recall (\%, chance 0.025\%); CLIPS: CLIPScore of the viewed image with the
+  EEG-retrieved caption (random caption: 0.360). Trainable parameters: EEG side 2.08M (projector only: 1.93M);
+  CLIP side 0 / 197k (LoRA) / 3.42M (partial).}
+  \label{tab:task2b}
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{3pt}
+  \begin{tabular}{lrcccccccc}
+    \toprule
+    Configuration & Ep. & Val cMAP & Test cMAP & Chance & Gap [95\% CI] & cR@1 & cR@5 & iR@1 & CLIPS \\
+    \midrule
+    \multicolumn{10}{l}{\emph{Text-encoder adaptation (full loss)}} \\
+    Frozen CLIP (baseline) & 18 & .0947 & .0950 & .0789 & .0161 [.0120, .0203] & 7.17 & 12.96 & 0.04 & .396 \\
+    LoRA, lr $10^{-4}$ & 17 & .1350 & .1332 & .1017 & .0315 [.0247, .0389] & 7.44 & 10.62 & 0.10 & .401 \\
+    LoRA, lr $10^{-5}$ & 17 & .1335 & \textbf{.1338} & .1023 & .0314 [.0240, .0387] & 7.56 & 9.27 & 0.00 & .405 \\
+    Partial, lr $10^{-5}$ & 15 & .1259 & .1254 & .0950 & .0304 [.0240, .0370] & 7.54 & 11.23 & 0.02 & .414 \\
+    Partial, lr $10^{-4}$ & 6 & .1114 & .1133 & .0874 & .0259 [.0203, .0311] & 7.69 & 13.48 & 0.04 & .406 \\
+    \midrule
+    \multicolumn{10}{l}{\emph{EEG side (frozen CLIP)}} \\
+    Projector only & 19 & .0921 & .0921 & .0768 & .0153 [.0112, .0194] & 7.56 & 13.44 & 0.04 & .398 \\
+    \midrule
+    \multicolumn{10}{l}{\emph{Loss ablations (frozen CLIP)}} \\
+    $-$KD & 18 & .0982 & .0990 & .0810 & .0180 [.0136, .0224] & 7.21 & 11.73 & 0.04 & .390 \\
+    Standard InfoNCE & 18 & .0927 & .0932 & .0777 & .0155 [.0115, .0196] & 7.21 & 13.35 & 0.04 & .396 \\
+    $-$classification & 19 & .0946 & .0945 & .0772 & .0173 [.0132, .0216] & 7.63 & 13.33 & 0.08 & .397 \\
+    $-$cosine & 13 & .0974 & .0964 & .0800 & .0164 [.0117, .0209] & 6.67 & 13.63 & 0.08 & .363 \\
+    $-$contrastive & 20 & .0738 & .0743 & .0667 & .0076 [.0052, .0101] & 6.79 & 16.02 & 0.04 & .429 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[!tb]
+  \centering
+  \includegraphics[width=\linewidth]{task2b_dynamics.pdf}
+  \caption{Task~2B curves. Validation loss is lowest at epochs 2--5, yet validation class-aware MAP keeps improving
+  for most runs, so loss and retrieval quality decouple. With lr $10^{-4}$ on 3.4M unfrozen CLIP parameters
+  (violet), validation MAP peaks at epoch 6 and then declines while training loss drops sharply.}
+  \label{fig:task2b_dyn}
+\end{figure}
+
+
+\paragraph{Retrieval is above chance at the category level only.}
+All 11 configurations beat their permutation chance with CIs that exclude zero (Table~\ref{tab:task2b}), meeting
+O3, but the effect is small: for the frozen-CLIP baseline, class-aware MAP is 0.095 against a chance of 0.079, and
+class-aware R@1 is 7.2\% against 4.6\%. Instance retrieval is at chance for every model: the best iR@1, 0.10\%, is 5
+of 5,200 queries against 1.3 expected by chance. Retrieved captions are semantically far from the truth (BERTScore
+F1 0.22--0.24 vs.\ 0.65 for CLIP in 2A), and their CLIPScore with the viewed image (0.36--0.43) is barely above a
+random caption's (0.360). The frozen-CLIP model's retrieved captions score 0.385 against \emph{arbitrary} test
+images, so only 0.011 of its 0.396 reflects trial-specific information.
+
+\paragraph{Fine-tuning the text encoder ``helps'' by collapsing the text space.}
+LoRA and partial fine-tuning raise test class-aware MAP from 0.095 to 0.113--0.134, up to 40\% on paper. But
+their chance level rises too (0.079 $\rightarrow$ 0.087--0.102), so the honest comparison is the gap, which
+roughly doubles from 0.016 to 0.026--0.032 (the CIs of both LoRA runs and of partial with lr $10^{-5}$ do not
+overlap the baseline's). Table~\ref{tab:geometry} shows \emph{why}: adapted encoders pull all captions together
+(mean pairwise cosine 0.52 $\rightarrow$ 0.87--0.95) and make same-class captions almost identical (0.97--0.99).
+Retrieval then reduces to picking the nearest class cluster, which is easier for weak EEG features but destroys
+the instance-level information of frozen CLIP. The adapted text space also drifts away from CLIP's images: the
+matched-minus-mismatched CLIPScore gap shrinks from 0.40 to 0.16 (LoRA, lr $10^{-4}$) and 0.04 (partial, lr
+$10^{-4}$). The high EEG--text cosine of these models (0.87--0.94) is thus not evidence of alignment: a random
+caption is almost as close (0.86--0.93). Partial with lr $10^{-4}$ overfits within a few epochs
+(Fig.~\ref{fig:task2b_dyn}); we keep its epoch-6 checkpoint.
+
+\begin{table}[!tb]
+  \caption{Geometry of the caption space at the selected checkpoints (test pool). Text--text: mean cosine between
+  caption embeddings. CLIPScore uses frozen CLIP image embeddings against the (adapted) caption embeddings.}
+  \label{tab:geometry}
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{lccccccc}
+    \toprule
+    & \multicolumn{3}{c}{Text--text cosine} & \multicolumn{2}{c}{CLIPScore (image, caption)} & \multicolumn{2}{c}{EEG--text cosine} \\
+    \cmidrule(lr){2-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}
+    Text encoder & all & same cls & diff.\ cls & match & mismatch & match & mismatch \\
+    \midrule
+    Frozen CLIP & 0.516 & 0.715 & 0.505 & 0.756 & 0.360 & 0.492 & 0.480 \\
+    LoRA, lr $10^{-4}$ & 0.883 & 0.985 & 0.878 & 0.478 & 0.321 & 0.878 & 0.868 \\
+    LoRA, lr $10^{-5}$ & 0.870 & 0.979 & 0.864 & 0.696 & 0.475 & 0.865 & 0.856 \\
+    Partial, lr $10^{-5}$ & 0.877 & 0.972 & 0.872 & 0.642 & 0.475 & 0.877 & 0.868 \\
+    Partial, lr $10^{-4}$ & 0.950 & 0.988 & 0.948 & 0.207 & 0.163 & 0.940 & 0.934 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Ablations and sensitivity}
+\label{sec:ablation}
+
+\paragraph{Loss terms (Table~\ref{tab:task2b}, bottom).}
+Only the contrastive term matters for ranking. Removing KD, the classification term or the debiasing leaves the
+gap within the baseline's CI (0.0155--0.0180 vs.\ 0.0161); removing the contrastive term halves it (0.0076).
+Removing the cosine term leaves the ranking unchanged (gap 0.0164) but drops the EEG--text cosine from 0.49 to
+0.03. The reason: $\Lcal_{\text{con}}$ and $\Lcal_{\text{KD}}$ depend only on \emph{differences} between a trial's
+similarities to different captions, so the component all captions share (their mean vector has norm 0.72) is
+ignored and the EEG embedding may point almost orthogonally to every caption. Only $\Lcal_{\text{cos}}$ makes the
+absolute similarity meaningful.
+
+\paragraph{EEG encoder.}
+Training only the projectors on a frozen Task~1 encoder gives the same gap as fine-tuning the encoder (0.0153 vs.\
+0.0161). Fine-tuning the encoder adds nothing, which suggests that the 64-d Task~1 features already set the limit
+on what can be retrieved.
+
+\paragraph{Candidate pool size.}
+Growing the pool from 4,046 test captions to all 9,825 leaves class-aware MAP essentially unchanged (frozen
+0.0950 $\rightarrow$ 0.0945; LoRA 0.1332 $\rightarrow$ 0.1330), as expected for a metric normalised by the number
+of relevant items. Task~1 ablations (heads, weight decay, augmentation) are in Sec.~\ref{sec:res1}.
+
+\subsection{Failure-mode analysis}
+\label{sec:failures}
+
+\begin{figure}[!tb]
+  \centering
+  \includegraphics[width=\linewidth]{task1_confusion.pdf}
+  \caption{Row-normalised test confusion matrices. Both models spread errors over a few ``default'' columns
+  (\emph{car} for FC, \emph{bus}, \emph{cat}, \emph{person} for the CNN--Transformer) instead of along
+  semantically related classes.}
+  \label{fig:confusion}
+\end{figure}
+
+\paragraph{1. Biased predictions under weak evidence.}
+With weak evidence the classifiers fall back on a few classes (Fig.~\ref{fig:confusion}): the shared-head CNN
+predicts \emph{bus} for 13.8\% of test trials (5\% expected), the FC model \emph{car} for 10.2\%. The largest
+confusions (bicycle$\rightarrow$bus 19.2\%, dog$\rightarrow$cat 18.8\%, boat$\rightarrow$bus 17.7\%) mostly fall in
+these default columns; few, such as dog$\rightarrow$cat, are plausibly semantic. Recalibrating the logits with a
+per-class bias estimated on validation data is a cheap fix we have not tried.
+
+\paragraph{2. Hubness in retrieval.}
+Without the contrastive term, EEG embeddings collapse toward one direction: the mean of the unit-norm embeddings
+has norm 0.95 (baseline 0.71). Only 248 distinct captions are retrieved at rank 1; ``Horse with saddle standing in
+stable'' is the top-1 answer for 22.6\% of queries and ten captions cover 57.3\% (Fig.~\ref{fig:bonus}c). These hubs
+are generically image-like (mean CLIPScore 0.42 against \emph{any} test image), which explains why this ablation
+has the highest CLIPScore in Table~\ref{tab:task2b} (0.429) despite the lowest MAP: CLIPScore of retrieved
+captions rewards hubness. The baseline retrieves 1,389 distinct captions (top caption 1.0\%), and the
+$-$cosine model, whose embeddings are most spread out (mean norm 0.11), 2,065.
+
+\paragraph{3. Cross-session overfitting} (Sec.~\ref{sec:res1}) and \textbf{4. text-space collapse}
+(Sec.~\ref{sec:res2b}) are the other two dominant failure modes.
+
+\subsection{Bonus: does the EEG embedding reproduce CLIP's category structure?}
+\label{sec:bonus}
+
+\begin{figure}[!tb]
+  \centering
+  \includegraphics[width=\linewidth]{bonus_structure.pdf}
+  \caption{(a, b) Cosine similarity between class centroids (diagonal blanked; classes grouped as vehicles,
+  animals, indoor objects, person, flower). CLIP's captions form clear vehicle and animal blocks; the frozen-CLIP
+  model's EEG centroids show weaker, different structure. (c) How often each caption is retrieved at rank 1
+  (log--log); the $-$contrastive model concentrates on a few hub captions.}
+  \label{fig:bonus}
+\end{figure}
+
+Representational similarity analysis \cite{kriegeskorte2008rsa} compares two spaces through their pairwise
+similarity structure. We average the EEG embeddings of the 260 test trials of each class and correlate the 190
+pairwise centroid similarities with those of CLIP's caption centroids (Fig.~\ref{fig:bonus}a,b). The EEG
+centroids are nearly identical (cosine 0.98--1.00), so class information is a small perturbation on a large
+shared component, and their pattern agrees only weakly with CLIP's (Spearman $\rho=0.13$, permutation $p=0.14$
+over class relabelings): the model pushes trials slightly toward the right class but has not learned CLIP's notion
+of which categories are similar.
+
+% =====================================================================================================
+\section{Discussion}
+\label{sec:discussion}
+
+\paragraph{Significance of the results.}
+Single-trial EEG from this paradigm contains category information that survives a change of recording day, but
+little of it: about 9--10\% accuracy for 20 balanced classes, and no measurable instance-level information
+through our pipeline. A compact model that respects the time-then-space structure of EEG matches a 100$\times$
+larger flat model but does not exceed it. This suggests that, at this data scale (15,600 trials), the limit is
+the signal and the cross-session shift, not model capacity.
+
+\paragraph{Sensitivity of the conclusions.}
+(i) \emph{Chance level.} Against the naive 0.05, the frozen-CLIP model's class-aware MAP (0.095) looks nearly
+twice chance; against its permutation chance (0.079) the margin is 0.016, and the LoRA ``gain'' partly reflects a
+shifted chance level. (ii) \emph{Single seed.} Every run uses seed 42, so differences inside the bootstrap CIs
+(and Task~1 differences with $p>0.05$) are ties. (iii) \emph{Model selection.} Checkpoints are chosen on session 4
+among 5 and 11 configurations, so the best test numbers are mildly optimistic. (iv) \emph{Input perturbations.}
+Per-electrode gain and electrode dropout left accuracy unchanged; between-subject variability (6.0--14.5\% for
+FC) dwarfs these effects.
+
+\paragraph{Limitations.}
+All subjects appear in training, so nothing here shows generalisation to new people. Images recur across
+sessions, so instance retrieval could benefit from memorisation (it does not; it is at chance). The Task~2B
+encoder starts from the per-subject-head checkpoint, the weaker Task~1 model. Our validation metric files are
+overwritten each epoch, so we take validation numbers from the training logs. Class-aware relevance treats
+multi-object scenes as single-label (Sec.~\ref{sec:res2a}).
+
+\paragraph{Risks and ethical considerations.}
+EEG is personal data: it can reveal health-related information, and decoders encode properties of the people
+they were trained on. Our decoding is far too weak for misuse, but stronger versions would require informed
+consent covering decoding uses, secure storage, and caution against presenting chance-adjacent decoding as ``mind
+reading''. The dataset is public (CC0) with coded subject identifiers.
+
+% =====================================================================================================
+\section{Future directions}
+\label{sec:future}
+(1) \emph{More data:} the full ds005589 dataset has 32 participants and about 800,000 trials in its fast 5\,Hz
+paradigm \cite{xue2024mss}; pretraining the encoder on them should help more than architectural changes, since
+encoder fine-tuning added nothing in 2B. (2) \emph{Reduce session shift} with per-session normalisation or
+covariance alignment, and test on held-out subjects. (3) \emph{Average repeated presentations} (up to 5 test
+trials per image), raising signal-to-noise roughly with the square root of their number. (4) \emph{Align to CLIP
+image embeddings} \cite{song2024nice,li2024atm}, which keep instance detail that short captions lack. (5)
+\emph{Regularise text adaptation} with a uniformity term \cite{wang2020alignment} so gains cannot come from
+collapse. (6) \emph{Debias classifiers} with logit adjustment, and run multiple seeds.
+
+% =====================================================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+We measured how much information about a viewed image is present in 0.5\,s of single-trial EEG recorded on a
+different day from the training data. For categories the answer is ``some'': all models are significantly above
+chance (best 9.73\%, chance 5\%), and our 135k-parameter CNN--Transformer matches the 15.6M-parameter baseline
+without exceeding it; per-subject heads, weight decay and augmentation do not help (O1, Q1, Q2). CLIP sets a high
+retrieval ceiling (96.7\% class-aware R@1, O2). EEG-based retrieval is reliably above a properly constructed chance
+level for categories but at chance for exact captions (O3). Two apparent improvements are measurement effects:
+text-encoder fine-tuning raises scores by collapsing captions into class clusters, and the highest CLIPScore comes
+from generic hub captions (Q3, Q4). EEG decoders should be judged against a permutation chance level, and the
+embedding geometry inspected before a gain is read as better decoding.
+
+% =====================================================================================================
+\section*{Team contributions}
+\begin{center}
+\footnotesize
+\begin{tabular}{lp{0.75\linewidth}}
+  \toprule
+  Member & Contributions \\
+  \midrule
+  Hind Jendara & Task~2A (zero-shot CLIP image-to-caption retrieval and its evaluation); Task~2B, jointly with
+  Sophie; the report (drafted with AI assistance, see below); the presentation slides. \\
+  Sophie Wang & Task~1 (FC baseline and CNN--Transformer experiments); Task~2B, jointly with Hind; merged our two
+  notebooks and ran the experiments on Sophie's compute credits, so we did not have to wait for a cluster allocation. \\
+  Both & Reviewed and discussed all results; edited the report; recorded the video. \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+\section*{AI use disclosure}
+\paragraph{Role.} After all experiments had been run, we used Claude Opus 5.5 (Anthropic), running as the Claude
+Code agent with access to our project folder, for analysis and writing. It did not modify the notebook or rerun
+any training; every model, log and saved output reported here comes from our notebook. It (i) read all 64 notebook
+cells with their printed logs and the saved result folders, and extracted the reported numbers by script rather
+than by hand; (ii) ran the post-hoc analyses on our saved predictions, embeddings and checkpoints: exact McNemar
+tests and per-subject accuracy (Task~1), the duplicate-caption and person-class analysis (2A), and the paired
+bootstrap CIs against permutation chance, caption-space geometry, hubness counts and RSA (2B); (iii) produced the
+figures (\texttt{make\_figures.py}) and the system diagram; (iv) drafted the text and the bibliography; and (v)
+looked up the dataset description on its OpenNeuro page, against which the dataset citation was checked.
+
+\paragraph{Verification.} Class-aware MAP and permutation chance recomputed from the saved test embeddings
+reproduced the saved metric files to four decimals. Parameter counts were checked by instantiating the models and
+loading the checkpoints; they match the trainable counts printed during training (e.g.\ 2,077,732 = 150,820 + 13
+$\times$ 148,224). The log excerpt in Sec.~\ref{sec:baselines} is copied verbatim. After the first draft, every
+number and claim was re-checked against script output and against what the cited papers actually report; every
+figure was rendered and inspected; and the LaTeX source was checked by script for unbalanced braces, undefined
+references and missing citations.
+
+\paragraph{Errors identified and corrected.} \emph{In the AI's draft:} (1) the abstract credited the
+baseline-matching CNN--Transformer with 151k parameters, the count of the per-subject-head model; the matching
+shared-head model has 135k. (2) It attributed to NICE and ATM \cite{song2024nice,li2024atm} a finding they do not
+report (that EEG carries category-level far better than instance-level information); the claim was removed.
+(3) It cited an MEG study \cite{cichy2014resolving} for an ``EEG/MEG'' timing claim; the claim now says MEG.
+(4) It called all splits class-balanced; we verified this only for validation and test. (5) It gave the
+fine-tuned class-aware MAP range as 0.125--0.134, omitting the 0.113 run; counted 17 training runs instead of 16;
+called subject 28 the best for every model where it only ties for some; and claimed, without evidence, that the
+CNN--Transformer overfits more slowly than the FC baseline. (6) Rendered figures showed overlapping legends and one
+curve hidden behind another; they were redrawn. (7) The draft disclosure described the metric recomputation as an
+``independent re-implementation'', but it reused the notebook's evaluation function; the wording was corrected.
+\emph{In our outputs, found during the analysis:} the per-epoch validation metric file is overwritten every epoch
+and so describes the last epoch rather than the selected checkpoint, so validation numbers are taken from the
+training logs; and top-1 retrievals recomputed from the saved embeddings give 0--8 fewer distinct captions than
+the saved retrievals (near-ties resolved differently in floating point), so hubness counts use the saved
+retrievals.
+
+\section*{Code availability}
+GitHub repository: \url{https://github.com/Hindjendara/11-685-EEG-Project}. The script
+\texttt{report/make\_figures.py} regenerates every figure and the recomputed statistics from the saved outputs.
+
+\small
+\bibliographystyle{abbrvnat}
+\bibliography{references}
+
+\end{document}

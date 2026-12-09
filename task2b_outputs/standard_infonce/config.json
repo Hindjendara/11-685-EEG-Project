@@ -1,0 +1,15 @@
+{
+  "name": "standard_infonce",
+  "clip_mode": "frozen",
+  "freeze_eeg": false,
+  "epochs": 20,
+  "debiased": false,
+  "weights": {
+    "cosine": 1.0,
+    "kd": 0.5,
+    "contrastive": 0.5,
+    "classification": 0.3
+  },
+  "n_eeg_trainable": 2077732,
+  "n_clip_trainable": 0
+}

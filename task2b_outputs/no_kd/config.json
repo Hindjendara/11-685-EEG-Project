@@ -1,0 +1,15 @@
+{
+  "name": "no_kd",
+  "clip_mode": "frozen",
+  "freeze_eeg": false,
+  "epochs": 20,
+  "weights": {
+    "cosine": 1.0,
+    "kd": 0.0,
+    "contrastive": 0.5,
+    "classification": 0.3
+  },
+  "debiased": true,
+  "n_eeg_trainable": 2077732,
+  "n_clip_trainable": 0
+}
