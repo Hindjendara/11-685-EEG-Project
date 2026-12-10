@@ -159,8 +159,7 @@ beside a wooden fence''); 8,778 of these strings are distinct.
 Sessions 1--3 form the training set (15,600 trials), session 4 the validation set (5,200) and session 5 the test
 set (5,200). Every subject appears in all three splits, so we measure \emph{cross-session} (different-day)
 generalisation, not generalisation to new people. The 5,200 test trials show 4,046 distinct images, which form
-the candidate caption pool of Tasks 2A and 2B. Images can recur across sessions: 1,642 of the 4,046 test images
-also appear in the validation session (we did not measure the overlap with training sessions).
+the candidate caption pool of Tasks 2A and 2B. Images can recur across sessions: 1,642 of the 4,046 test images also appear in the validation session and 3,222 (79.6\%) in the training sessions (although only 11.6\% of test trials show an image that the same subject saw during training).
 
 \paragraph{Normalisation.}
 Statistics are computed on the training set only and reused for validation and test, so nothing leaks from
@@ -382,9 +381,7 @@ Test loss: 3.1862
 Train (eval mode) | Accuracy: 53.3590% | Loss: 2.1994
 \end{verbatim}}
 \vspace{-2mm}
-The validation loss reaches its minimum (3.106) at epoch 19 and then rises while validation accuracy keeps
-creeping up: after epoch 19 the model becomes more confident on its wrong predictions faster than it gains
-correct ones.
+The validation loss is lowest between epochs 19 and 26 (minimum 3.102 at epoch 26) and then rises while validation accuracy keeps creeping up. After that point, the model becomes more confident on its wrong predictions faster than it gains correct ones. The dataset paper reports about 10\% for this network within a single session (at max 16\%) and lower accuracy across sessions \cite{xue2024mss}, so our cross-session 9.73\% is in line with it. Note that while our midterm abstract and video reported 9.10\%, that was from an earlier run of the same code on a Tesla T4 on Colab; all numbers here come from our final run on an RTX A6000.
 
 \paragraph{Extensions and experimental plan.}
 We ran 16 training runs (seed 42 each) plus the zero-shot CLIP evaluation. Task~1: the FC baseline, the
@@ -740,7 +737,7 @@ embedding geometry inspected before a gain is read as better decoding.
   Hind Jendara & Task~2A (zero-shot CLIP image-to-caption retrieval and its evaluation); Task~2B, jointly with
   Sophie; the report (drafted with AI assistance, see below); the presentation slides. \\
   Sophie Wang & Task~1 (FC baseline and CNN--Transformer experiments); Task~2B, jointly with Hind; merged our two
-  notebooks and ran the experiments on Sophie's compute credits, so we did not have to wait for a cluster allocation. \\
+  notebooks and ran the experiments on an RTX A6000 via the LTI Babel cluster (which Sophie had access to), so we did not have to wait for a cluster allocation. \\
   Both & Reviewed and discussed all results; edited the report; recorded the video. \\
   \bottomrule
 \end{tabular}
@@ -756,6 +753,7 @@ tests and per-subject accuracy (Task~1), the duplicate-caption and person-class 
 bootstrap CIs against permutation chance, caption-space geometry, hubness counts and RSA (2B); (iii) produced the
 figures (\texttt{make\_figures.py}) and the system diagram; (iv) drafted the text and the bibliography; and (v)
 looked up the dataset description on its OpenNeuro page, against which the dataset citation was checked.
+All code was human generated, but Claude Opus 5.5 (max reasoning, Claude Web) was used to assist with fixing some general CUDA/Numpy errors and helping with general design and execution workflow in the notebook for task 2B (as permitted by the AI usage policy)
 
 \paragraph{Verification.} Class-aware MAP and permutation chance recomputed from the saved test embeddings
 reproduced the saved metric files to four decimals. Parameter counts were checked by instantiating the models and
@@ -789,5 +787,66 @@ GitHub repository: \url{https://github.com/Hindjendara/11-685-EEG-Project}. The 
 \small
 \bibliographystyle{abbrvnat}
 \bibliography{references}
+
+\normalsize
+\appendix
+\section{Appendix: Full per-subject and Task~2B results}
+\label{sec:appendix}
+Table~\ref{tab:persubject} gives the per-subject test accuracy of every Task~1 model, and Table~\ref{tab:task2b_full} every Task~2B metric from Sec.~\ref{sec:metrics} for all 11 configurations.
+
+\begin{table}[!tb]
+  \caption{Task~1 per-subject test accuracy (\%), 400 test trials per subject (standard error $\approx$1.4\,pp). The last two columns are variants of the per-subject-head model. Bold: best subject per model.}
+  \label{tab:persubject}
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{5pt}
+  \begin{tabular}{lrrrrr}
+    \toprule
+    Subject & FC & CNN-T shared & CNN-T per-subj. & $-$weight decay & +augmentation \\
+    \midrule
+    sub-02 & 9.50 & 9.50 & 5.50 & 6.25 & 5.50 \\
+    sub-03 & 7.50 & 10.25 & 6.50 & 7.00 & 5.25 \\
+    sub-05 & 9.50 & 9.75 & 7.50 & 7.25 & 8.00 \\
+    sub-09 & 10.50 & 9.00 & 7.50 & 7.50 & 9.50 \\
+    sub-14 & 12.00 & 8.75 & 9.00 & 9.25 & 9.00 \\
+    sub-15 & 7.00 & 6.50 & 7.75 & 8.00 & 6.25 \\
+    sub-17 & 13.00 & 10.00 & 9.00 & 8.75 & 8.00 \\
+    sub-19 & 7.50 & 9.25 & 6.25 & 6.50 & 5.50 \\
+    sub-20 & 8.25 & 9.00 & 6.75 & 6.75 & 5.50 \\
+    sub-23 & 13.25 & \textbf{10.75} & 8.25 & 8.00 & 5.50 \\
+    sub-24 & 8.00 & 10.50 & 8.50 & 9.00 & 9.50 \\
+    sub-28 & \textbf{14.50} & \textbf{10.75} & \textbf{11.50} & \textbf{11.50} & \textbf{12.75} \\
+    sub-29 & 6.00 & 7.75 & 5.50 & 5.50 & 4.50 \\
+    \midrule
+    All subjects & 9.73 & 9.37 & 7.65 & 7.79 & 7.29 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[!tb]
+  \caption{Task~2B, all metrics on the test session (5,200 EEG queries, 4,046 candidate captions). iR@K / cR@K: instance-level / class-aware Recall@K (\%); iMAP / cMAP: caption-level / class-aware MAP; BERT: BERTScore F1 of the top-1 caption, with the share of queries above 0.7; CLIPS: CLIPScore of the viewed image with the retrieved caption. Permutation chance for each run is in Table~\ref{tab:task2b}.}
+  \label{tab:task2b_full}
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{3pt}
+  \resizebox{\linewidth}{!}{%
+  \begin{tabular}{lrrrrrrrrrrr}
+    \toprule
+    Configuration & iR@1 & iR@3 & iR@5 & iMAP & cR@1 & cR@3 & cR@5 & cMAP & BERT & BERT$>$0.7 & CLIPS \\
+    \midrule
+    Frozen CLIP (baseline) & 0.04 & 0.13 & 0.21 & 0.0029 & 7.17 & 10.77 & 12.96 & 0.0950 & 0.238 & 0.33\% & 0.396 \\
+    LoRA, lr $10^{-4}$ & 0.10 & 0.21 & 0.31 & 0.0039 & 7.44 & 9.50 & 10.62 & 0.1332 & 0.236 & 0.52\% & 0.401 \\
+    LoRA, lr $10^{-5}$ & 0.00 & 0.08 & 0.13 & 0.0027 & 7.56 & 8.46 & 9.27 & 0.1338 & 0.240 & 0.31\% & 0.405 \\
+    Partial, lr $10^{-5}$ & 0.02 & 0.04 & 0.12 & 0.0027 & 7.54 & 9.83 & 11.23 & 0.1254 & 0.232 & 0.27\% & 0.414 \\
+    Partial, lr $10^{-4}$ & 0.04 & 0.17 & 0.23 & 0.0036 & 7.69 & 11.58 & 13.48 & 0.1133 & 0.241 & 0.31\% & 0.406 \\
+    Projector only & 0.04 & 0.12 & 0.23 & 0.0032 & 7.56 & 11.25 & 13.44 & 0.0921 & 0.244 & 0.33\% & 0.398 \\
+    $-$KD & 0.04 & 0.12 & 0.19 & 0.0031 & 7.21 & 10.02 & 11.73 & 0.0990 & 0.242 & 0.37\% & 0.390 \\
+    Standard InfoNCE & 0.04 & 0.12 & 0.21 & 0.0028 & 7.21 & 10.88 & 13.35 & 0.0932 & 0.239 & 0.31\% & 0.396 \\
+    $-$classification & 0.08 & 0.17 & 0.21 & 0.0032 & 7.63 & 11.19 & 13.33 & 0.0945 & 0.241 & 0.37\% & 0.397 \\
+    $-$cosine & 0.08 & 0.17 & 0.29 & 0.0035 & 6.67 & 10.98 & 13.63 & 0.0964 & 0.222 & 0.25\% & 0.363 \\
+    $-$contrastive & 0.04 & 0.12 & 0.13 & 0.0026 & 6.79 & 12.10 & 16.02 & 0.0743 & 0.235 & 0.19\% & 0.429 \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
 
 \end{document}
